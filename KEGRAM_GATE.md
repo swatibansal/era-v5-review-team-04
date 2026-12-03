@@ -57,3 +57,69 @@ PARITY_PASS
 At `f4af28c` (the same two files copied into a clean checkout): `4 failed, 7 passed`; the four are the validation tests.
 CPU only, torch 2.14.1. The same checks run inside era-v5-lab as the T04 R1 gate (`teams/04-ke2/kegram_gate/`), with the
 production p1536 table and a CPU timer.
+
+---
+
+# Layer attention (`v5/model/lattn.py`, added at `402885f`)
+
+Reviewed the same evening it was published, all four items, against `docs/LATTN_INTERFACE.md`.
+
+## Correctness
+
+**Right at the production settings.** Output, `mix` and the gradients to `x`, `y` and every delta agree with an independent float64
+implementation of the docstring (loops over deltas and heads, no shared einsum strings) for `n_heads = 1`, `n_heads = 4` with the
+full-width norm, and `n_heads = 4` with `per_slice_norm=True`; width 1,024, depth 16, the deepest block (15 deltas):
+
+| Quantity | max relative error vs float64 |
+|---|---:|
+| output | < 1.2e-7 |
+| mix | < 6e-7 |
+| gradients to x, y, every delta | < 6e-7 |
+
+The six items of the interface note all hold: (1) the single-head formula, (2) head independence only with `per_slice_norm=True`
+(bitwise), and with the full-width norm head 0 does change when the other slices change, (3) `deltas = []` returns `y`, one delta
+gives `mix == delta_0` bitwise, (4) bf16 inputs give bf16 output within 5e-3 of float64, (5) gradients reach x, y and every delta and
+`parameters()` is empty, (6) is a model.py rule and is not testable here.
+
+**One seam, fixed:** `lattn.py` kept its own `RN_EPS = [None]`, separate from `v5/model/norms.py`. `norms.set_rn_eps()` (set from
+`V5Config.rn_eps`, the X24 eps 1e-12 rule) therefore did not reach layer attention, while it does reach KE-gram's `rn`. *Fix:*
+import `RN_EPS` from `norms` when the package is present, fall back to a local list when the file is used standalone. The test
+`test_eps_is_shared_with_norms` fails at `402885f` and passes with the fix.
+
+## Tests
+
+`tests/gates/test_lattn.py`: the three parity settings, the six interface items, the eps seam. Width and depth are inputs
+(`V5_LATTN_WIDTH`, `V5_LATTN_LAYERS`).
+
+```
+$ PYTHONPATH=. OMP_NUM_THREADS=4 python -m pytest -q tests/gates/test_lattn.py
+9 passed
+$ V5_LATTN_WIDTH=1024 V5_LATTN_LAYERS=16 PYTHONPATH=. python -m pytest -q tests/gates/test_lattn.py
+9 passed
+$ PYTHONPATH=. python -m pytest -q tests/gates/test_kegram_gate.py tests/gates/test_kegram_validation.py tests/gates/test_lattn.py
+20 passed
+```
+At `402885f` with the same test file: `1 failed, 8 passed` (the eps test).
+
+## Speed (CPU, torch 2.14.1, 4 threads, width 1,024, depth 16, 512 tokens, fp32, forward and backward)
+
+| Block | ms |
+|---|---:|
+| block 1 (1 delta) | 5.0 |
+| block 15 (15 deltas) | 35.0 |
+| one model step, blocks 1..15 summed | 325.7 |
+
+What dominates at the deepest block: `bmm` 39% (the two einsums over depth), elementwise `mul` 16%, `copy_` 12% (the
+`torch.stack` of k deltas and the fp32 casts), the rest under 4% each. Block k stacks k tensors of [B, T, d], so time and memory grow
+linearly with depth; at width 4,096 and 24 layers this is why layer attention fits 4,096 tokens on a 16 GB card where KE-gram fits
+32,768 (Yasir, 3 Dec). GPU numbers: needs GPU run (`bench_lattn_step.py` in era-v5-lab, `teams/04-ke2/kegram_gate/`).
+
+## Dtype audit
+
+| Path | dtypes |
+|---|---|
+| `rn` | fp32 statistics and normalisation, cast back to the input dtype |
+| softmax logits | fp32 (`qn.float()`, `kn.float()`), divided by `sqrt(d)` or `sqrt(d / H)` |
+| attention weights | cast to the **delta dtype** before the weighted sum: under bf16 the weights round to bf16 (3 significant digits) before multiplying the deltas; the observable effect is 5e-3 relative on the output at width 1,024 |
+| `mix`, output | the delta dtype; `alpha * rn(mix)` is added in that dtype |
+| eps | `None` = the dtype eps of the fp32 input (1.19e-7), now shared with `norms.RN_EPS` |
